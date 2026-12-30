@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -38,7 +39,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,8 +54,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
@@ -77,6 +77,8 @@ import app.matthieu.cairngps.data.WaypointRepository
 import app.matthieu.cairngps.domain.format.defaultWaypointName
 import app.matthieu.cairngps.domain.format.formatShortDistance
 import app.matthieu.cairngps.domain.format.formatWaypointMetaLine
+import app.matthieu.cairngps.ui.onboarding.OnboardingTarget
+import app.matthieu.cairngps.ui.onboarding.onboardingTarget
 import app.matthieu.cairngps.ui.theme.CairnAmber
 import app.matthieu.cairngps.ui.theme.CairnGpsTheme
 import app.matthieu.cairngps.ui.theme.CairnGreen
@@ -98,8 +100,6 @@ import app.matthieu.cairngps.ui.theme.LightStatusText
 import app.matthieu.cairngps.ui.theme.LightWaypointIconBg
 import app.matthieu.cairngps.ui.theme.LocalIsLightTheme
 import app.matthieu.cairngps.ui.theme.MonoFontFamily
-import app.matthieu.cairngps.ui.onboarding.OnboardingTarget
-import app.matthieu.cairngps.ui.onboarding.onboardingTarget
 import app.matthieu.cairngps.ui.theme.OnGreenButton
 import app.matthieu.cairngps.ui.theme.Sym
 import app.matthieu.cairngps.ui.theme.WaypointIconBg
@@ -197,28 +197,29 @@ private fun CompassScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            when {
-                !uiState.sensorAvailable -> SensorUnavailable()
-                else -> {
-                    if (uiState.needsCalibration) {
-                        CalibrationBanner()
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .onboardingTarget(OnboardingTarget.COMPASS_DIAL),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CompassDial(uiState)
-                    }
-                    DeclinationInfo(uiState)
-                    TargetCard(
-                        uiState = uiState,
-                        onChangeTarget = { showTargetPicker = true },
-                        modifier = Modifier.onboardingTarget(OnboardingTarget.COMPASS_TARGET),
-                    )
+            if (uiState.needsCalibration) {
+                CalibrationBanner()
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .onboardingTarget(OnboardingTarget.COMPASS_DIAL),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (uiState.sensorAvailable) {
+                    CompassDial(uiState)
+                } else {
+                    SensorUnavailable()
                 }
             }
+            if (uiState.sensorAvailable) {
+                DeclinationInfo(uiState)
+            }
+            TargetCard(
+                uiState = uiState,
+                onChangeTarget = { showTargetPicker = true },
+                modifier = Modifier.onboardingTarget(OnboardingTarget.COMPASS_TARGET),
+            )
         }
     }
 }
@@ -417,18 +418,20 @@ private fun TargetCard(uiState: CompassUiState, onChangeTarget: () -> Unit, modi
                         }
                     }
                     Column(horizontalAlignment = Alignment.End) {
-                        val relative = uiState.relativeBearingDegrees
-                        Sym(
-                            icon = Glyph.Navigation,
-                            contentDescription = null,
-                            filled = true,
-                            tint = if (light) CairnGreenDark else CairnGreen,
-                            modifier = if (relative != null) {
-                                Modifier.rotateGlyph(relative)
-                            } else {
-                                Modifier
-                            },
-                        )
+                        if (uiState.sensorAvailable) {
+                            val relative = uiState.relativeBearingDegrees
+                            Sym(
+                                icon = Glyph.Navigation,
+                                contentDescription = null,
+                                filled = true,
+                                tint = if (light) CairnGreenDark else CairnGreen,
+                                modifier = if (relative != null) {
+                                    Modifier.rotateGlyph(relative)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                        }
                         val distance = uiState.targetDistanceMeters
                         if (distance != null) {
                             Text(

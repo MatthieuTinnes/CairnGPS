@@ -12,9 +12,10 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
- * A single compass reading derived from the device's rotation vector sensor.
+ * A single compass reading derived from the device's orientation sensors.
  *
  * @property azimuthMagneticDegrees Heading of the top of the device relative to *magnetic* north,
  *                                  clockwise, normalized to 0..360. The declination toward true
@@ -31,9 +32,10 @@ data class CompassReading(
 /**
  * Single source of truth for compass heading, wrapping [SensorManager].
  *
- * Deliberately uses [Sensor.TYPE_ROTATION_VECTOR] rather than manually fusing the accelerometer
- * and magnetometer: the rotation vector is already gravity-compensated and tilt-corrected by the
- * platform sensor-fusion, so it is far more stable and needs no hand-rolled complementary filter.
+ * Prefers [Sensor.TYPE_ROTATION_VECTOR]: it is already gravity-compensated and tilt-corrected by the
+ * platform sensor-fusion, so it is the most stable source. Devices without a gyroscope often don't
+ * expose it, so this falls back to [Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR] (optional for
+ * manufacturers), then to combining the raw accelerometer and magnetometer.
  */
 class CompassRepository internal constructor(context: Context, private val demo: DemoGpsSource?) {
 
@@ -51,38 +53,40 @@ class CompassRepository internal constructor(context: Context, private val demo:
 
     private val rotationVectorSensor: Sensor? =
         sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
 
-    /** Whether this device exposes a rotation vector sensor at all (some cheap devices don't). */
-    val isSensorAvailable: Boolean get() = demo != null || rotationVectorSensor != null
+    private val accelerometer: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    private val magnetometer: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+
+    /** Whether this device has any sensor combination a heading can be derived from. */
+    val isSensorAvailable: Boolean
+        get() = demo != null ||
+            rotationVectorSensor != null ||
+            (accelerometer != null && magnetometer != null)
 
     /**
      * Cold [Flow] of compass readings. A listener is registered per collector and unregistered
      * automatically when collection stops, so listening follows the collector's lifecycle
-     * (typically ON_START → ON_STOP). Emits nothing if the device has no rotation vector sensor.
+     * (typically ON_START → ON_STOP). Emits nothing if [isSensorAvailable] is false.
      */
-    fun headingUpdates(): Flow<CompassReading> = demo?.headingUpdates() ?: sensorHeadingUpdates()
-
-    private fun sensorHeadingUpdates(): Flow<CompassReading> = callbackFlow {
-        val sensor = rotationVectorSensor
-        if (sensor == null) {
-            close()
-            return@callbackFlow
+    fun headingUpdates(): Flow<CompassReading> {
+        if (demo != null) return demo.headingUpdates()
+        if (rotationVectorSensor != null) return rotationVectorUpdates(rotationVectorSensor)
+        if (accelerometer != null && magnetometer != null) {
+            return accelerometerMagnetometerUpdates(accelerometer, magnetometer)
         }
+        return emptyFlow()
+    }
 
+    private fun rotationVectorUpdates(sensor: Sensor): Flow<CompassReading> = callbackFlow {
         // Reused across callbacks to avoid allocating on every sensor event.
         val rotationMatrix = FloatArray(9)
         val orientation = FloatArray(3)
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
-                // Rotation vector → rotation matrix → orientation angles. orientation[0] is the
-                // azimuth: rotation about the vertical axis, i.e. where the top of the device points
-                // relative to magnetic north.
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                SensorManager.getOrientation(rotationMatrix, orientation)
-                val azimuthDeg = Math.toDegrees(orientation[0].toDouble()).toFloat()
-                val normalized = (azimuthDeg % 360f + 360f) % 360f
-                trySend(CompassReading(normalized, event.accuracy))
+                trySend(CompassReading(azimuthDegrees(rotationMatrix, orientation), event.accuracy))
             }
 
             override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {
@@ -99,7 +103,65 @@ class CompassRepository internal constructor(context: Context, private val demo:
         // Keep only the latest reading if a slow collector falls behind.
         .conflate()
 
+    private fun accelerometerMagnetometerUpdates(
+        accelerometer: Sensor,
+        magnetometer: Sensor,
+    ): Flow<CompassReading> = callbackFlow {
+        val rotationMatrix = FloatArray(9)
+        val orientation = FloatArray(3)
+        val gravity = FloatArray(3)
+        val geomagnetic = FloatArray(3)
+        var hasGravity = false
+        var hasGeomagnetic = false
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+                    smooth(event.values, gravity, seeded = hasGravity)
+                    hasGravity = true
+                    return
+                }
+                smooth(event.values, geomagnetic, seeded = hasGeomagnetic)
+                hasGeomagnetic = true
+
+                // Emitting on magnetometer events only keeps the same rate as the rotation vector,
+                // which the ViewModel's low-pass filter is tuned for. getRotationMatrix() fails when
+                // the vectors are unusable (free fall, field parallel to gravity).
+                if (hasGravity &&
+                    SensorManager.getRotationMatrix(rotationMatrix, null, gravity, geomagnetic)
+                ) {
+                    trySend(CompassReading(azimuthDegrees(rotationMatrix, orientation), event.accuracy))
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
+        }
+
+        sensorManager.registerListener(listener, accelerometer, SensorManager.SENSOR_DELAY_UI)
+        sensorManager.registerListener(listener, magnetometer, SensorManager.SENSOR_DELAY_UI)
+
+        awaitClose { sensorManager.unregisterListener(listener) }
+    }
+        .conflate()
+
+    /** Heading of the top of the device relative to magnetic north, normalized to 0..360. */
+    private fun azimuthDegrees(rotationMatrix: FloatArray, orientation: FloatArray): Float {
+        SensorManager.getOrientation(rotationMatrix, orientation)
+        val azimuthDeg = Math.toDegrees(orientation[0].toDouble()).toFloat()
+        return (azimuthDeg % 360f + 360f) % 360f
+    }
+
+    /** Low-pass filters [input] into [output] in place; the first sample is copied as is. */
+    private fun smooth(input: FloatArray, output: FloatArray, seeded: Boolean) {
+        for (i in output.indices) {
+            output[i] = if (seeded) output[i] + RAW_SMOOTHING_ALPHA * (input[i] - output[i]) else input[i]
+        }
+    }
+
     companion object {
+        /** Raw sensors have no platform fusion to reject hand shake, hence this extra filtering. */
+        private const val RAW_SMOOTHING_ALPHA = 0.3f
+
         /**
          * A [CompassRepository] permanently backed by [DemoGpsSource], regardless of [DemoMode].
          * Used by the onboarding tour so the dial follows the simulated walk on the real Compass
