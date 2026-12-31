@@ -7,7 +7,7 @@ import app.matthieu.cairngps.data.Waypoint
 /**
  * State of the compass screen.
  *
- * @property sensorAvailable   False when the device has no rotation vector sensor at all.
+ * @property sensorAvailable   False when the device has no usable compass sensor at all.
  * @property hasData           True once at least one (smoothed) heading has been produced.
  * @property headingDegrees    Displayed heading in degrees (0..360), already resolved against the
  *                             selected north reference (magnetic or true).
@@ -60,7 +60,7 @@ data class CompassUiState(
      * faces. `null` unless both the target bearing and the current heading are known.
      */
     val relativeBearingDegrees: Float?
-        get() = bearingToTargetDegrees?.let { target ->
+        get() = bearingToTargetDegrees?.takeIf { hasData }?.let { target ->
             ((target - headingDegrees) % 360f + 360f) % 360f
         }
 }
